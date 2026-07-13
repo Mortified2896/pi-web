@@ -3,6 +3,33 @@ import { PiSessionService } from "./piSessionService.js";
 import { CapturingSessionEventHub, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, sessionRef } from "./piSessionService.testSupport.js";
 
 describe("PiSessionService archive and cleanup", () => {
+  it("keeps an idle runtime usable when durable archive storage fails", async () => {
+    const fake = fakeRuntime("idle", { sessionFile: "/sessions/idle.jsonl" });
+    const listed = sessionRecord("idle");
+    const service = new PiSessionService(new CapturingSessionEventHub(), {
+      createAgentRuntime: runtimeCreator(fake.runtime),
+      archiveStore: {
+        list: () => Promise.resolve([]),
+        get: () => Promise.resolve(undefined),
+        archive: () => Promise.reject(new Error("archive disk unavailable")),
+        restore: () => Promise.resolve(),
+        isArchived: () => Promise.resolve(false),
+      },
+      sessionManager: {
+        create: () => fakeSessionManager(),
+        list: () => Promise.resolve([listed]),
+        open: () => fakeSessionManager(),
+      },
+      heartbeatIntervalMs: 60_000,
+    });
+
+    await expect(service.status(sessionRef("idle"))).resolves.toMatchObject({ sessionId: "idle" });
+    await expect(service.archive(sessionRef("idle"))).rejects.toThrow("archive disk unavailable");
+    await expect(service.status(sessionRef("idle"))).resolves.toMatchObject({ sessionId: "idle" });
+
+    await service.dispose();
+  });
+
   it("archives a session subtree within the root workspace", async () => {
     const archivedInputs: string[] = [];
     const root = sessionRecord("root");

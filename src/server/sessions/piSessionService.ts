@@ -1171,8 +1171,8 @@ export class PiSessionService {
     const session = await this.getOrOpen(ref);
     if (this.hasActiveWork(session)) throw new Error("Stop current session activity before archiving");
     const archiveInput = await this.archiveInputForSession(session);
-    await this.closeActive(session.sessionId);
     await this.archiveStore.archive(archiveInput);
+    await this.closeActive(session.sessionId);
   }
 
   async archiveMany(refs: readonly SessionBulkMutationRef[]): Promise<SessionBulkArchiveResponse> {
@@ -1214,19 +1214,13 @@ export class PiSessionService {
     }
 
     const readyInputs: ArchiveSessionInput[] = [];
-    for (const item of planItems) {
-      try {
-        await this.closeActive(item.input.sessionId);
-        readyInputs.push(item.input);
-      } catch (error: unknown) {
-        failures.push({ sessionId: item.input.sessionId, error: errorMessage(error) });
-      }
-    }
+    for (const item of planItems) readyInputs.push(item.input);
 
     const archivedSessionIds = [...alreadyArchivedSessionIds];
     try {
       const archived = await this.archiveStoreArchiveMany(readyInputs);
       archivedSessionIds.push(...archived.map((record) => record.sessionId));
+      for (const record of archived) await this.closeActive(record.sessionId);
     } catch (error: unknown) {
       for (const input of readyInputs) failures.push({ sessionId: input.sessionId, error: errorMessage(error) });
     }
@@ -1248,8 +1242,8 @@ export class PiSessionService {
     if (busy !== undefined) throw new Error(`Stop current session activity before archiving ${sessionDisplayName(busy)}`);
 
     const archiveInputs = plan.unarchivedTargets.map((target) => archiveInputFromCandidate(target));
-    for (const input of archiveInputs) await this.closeActive(input.sessionId);
     await this.archiveStoreArchiveMany(archiveInputs);
+    for (const input of archiveInputs) await this.closeActive(input.sessionId);
 
     return {
       archived: true,
