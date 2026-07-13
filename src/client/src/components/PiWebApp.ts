@@ -51,6 +51,7 @@ import "./PromptEditor";
 import type { PromptEditor } from "./PromptEditor";
 import "./StatusBar";
 import "./CommandPicker";
+import { buildModelDialogOptions } from "./modelDialogOptions";
 import "./ActionPalette";
 import "./AuthDialog";
 import "./ProjectDialog";
@@ -1719,19 +1720,9 @@ export class PiWebApp extends LitElement {
 
   private async openModelDialog() {
     const models = await this.sessions.listModels();
-    const currentProvider = this.state.status?.model?.provider;
-    const currentId = this.state.status?.model?.id;
+    const current = this.state.status?.model;
     this.setState({
-      modelDialog: {
-        title: "Select Model",
-        ...(currentProvider !== undefined && currentId !== undefined ? { selectedValue: `${currentProvider}/${currentId}` } : {}),
-        options: models.map((model) => {
-          const provider = model.provider ?? "";
-          const id = model.id ?? "";
-          const isCurrent = provider === currentProvider && id === currentId;
-          return { value: `${provider}/${id}`, label: `${id}${isCurrent ? " ✓ current" : ""}`, description: provider };
-        }),
-      },
+      modelDialog: buildModelDialogOptions(models, current),
     });
   }
 
