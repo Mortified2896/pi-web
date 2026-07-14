@@ -138,3 +138,128 @@ describe("appendThinking", () => {
     ]);
   });
 });
+
+describe("reasoning-protocol scrubbing on persisted reload", () => {
+  // These cover the MiniMax-M3 wire bug observed on 2026-07-13: the model
+  // emits a literal `</think>` text delta after the reasoning_content
+  // deltas, which lands in the persisted JSONL as the first text part of
+  // the assistant's final content array. Without scrubbing, the rendered
+  // conversation begins with the visible tag `</think>`.
+
+  it("strips a leading `</think>` from assistant text on reload", () => {
+    expect(normalizeMessage({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "let me think" },
+        { type: "text", text: "</think># Heading" },
+      ],
+    })).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "let me think" }, { type: "text", text: "# Heading" }] },
+    ]);
+  });
+
+  it("strips a leading `</think>` even when the reasoning block is empty", () => {
+    expect(normalizeMessage({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "" },
+        { type: "text", text: "</think>final answer" },
+      ],
+    })).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "final answer" }] },
+    ]);
+  });
+
+  it("scrubs stray protocol markers from thinking content on reload", () => {
+    expect(normalizeMessage({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "step 1<think>oops</think>step 2" },
+        { type: "text", text: "answer" },
+      ],
+    })).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "step 1oopsstep 2" }, { type: "text", text: "answer" }] },
+    ]);
+  });
+
+  it("does not scrub `</think>` from user or tool result content", () => {
+    // A user prompt may legitimately contain the literal string.
+    expect(normalizeMessages([
+      { role: "user", content: "use </think> as a delimiter" },
+      { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "before </think> after" }] },
+    ])).toEqual([
+      textMessage("user", "use </think> as a delimiter"),
+      { role: "tool", parts: [{ type: "toolResult", toolName: "bash", text: "before </think> after", content: [{ type: "text", text: "before </think> after" }], isError: false }] },
+    ]);
+  });
+});
+
+describe("reasoning-protocol scrubbing on live streaming", () => {
+  // Cover the streaming entry points used by chatTranscript.ts. The model
+  // emits `reasoning_content` deltas (which become assistant.thinking
+  // events routed to appendThinking) followed by a literal `</think>`
+  // text delta (which becomes an assistant.delta event routed to
+  // appendText). The bug we are fixing: the `</think>` text delta
+  // must not leak into the user-visible answer.
+
+  it("drops a lone `</think>` text delta from the assistant", () => {
+    const after = appendText(
+      [{ role: "assistant", parts: [{ type: "thinking", text: "let me think" }] }],
+      "assistant",
+      "</think>",
+    );
+    expect(after).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "let me think" }] },
+    ]);
+  });
+
+  it("drops a `</think>` text delta even when no reasoning block exists", () => {
+    const after = appendText([], "assistant", "</think>");
+    // The lone `</think>` must not produce a visible assistant card.
+    expect(after).toEqual([]);
+  });
+
+  it("drops a `</think>` text delta and appends the following answer", () => {
+    const messages: ReturnType<typeof appendThinking> = appendThinking(
+      appendThinking([], "step 1"),
+      " step 2",
+    );
+    const after = appendText(messages, "assistant", "final answer");
+    expect(after).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "step 1 step 2" }, { type: "text", text: "final answer" }] },
+    ]);
+  });
+
+  it("handles a `</think>` text delta split across two streaming chunks", () => {
+    const messages: ReturnType<typeof appendThinking> = appendThinking(
+      appendThinking([], "step 1"),
+      " step 2",
+    );
+    const a = appendText(messages, "assistant", "</thi");
+    // The split first half must not be appended to the trailing text part
+    // (there is no trailing text part), but must also not be visible
+    // to the user.
+    expect(a).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "step 1 step 2" }] },
+    ]);
+    const b = appendText(a, "assistant", "nk>");
+    // The completed `</think>` tag is dropped.
+    expect(b).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "step 1 step 2" }] },
+    ]);
+    const c = appendText(b, "assistant", "final answer");
+    expect(c).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "step 1 step 2" }, { type: "text", text: "final answer" }] },
+    ]);
+  });
+
+  it("does not scrub `</think>` from user prompts or tool text", () => {
+    // A user prompt may legitimately contain the literal string.
+    expect(appendText([], "user", "type </think> please")).toEqual([
+      textMessage("user", "type </think> please"),
+    ]);
+    expect(appendText([], "tool", "</think>")).toEqual([
+      textMessage("tool", "</think>"),
+    ]);
+  });
+});

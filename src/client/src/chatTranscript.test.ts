@@ -294,3 +294,109 @@ describe("applyTranscriptEvent", () => {
     ]);
   });
 });
+
+describe("applyTranscriptEvent: MiniMax-M3 reasoning-protocol wire bug", () => {
+  // Wire evidence (captured 2026-07-13 against OmniRoute's
+  // `auto/best-coding` combo resolving to MiniMax-M3):
+  //   1. reasoning_content deltas stream to the client as
+  //      `assistant.thinking.delta` events.
+  //   2. The first content delta is a literal 8-character string
+  //      `</think>` (the close-tag leak).
+  //   3. Subsequent text deltas carry the actual final answer.
+  // Required behavior: the literal `</think>` must never appear in
+  // the user-visible transcript, the message must not be fragmented
+  // into multiple assistant cards, and the persisted message must
+  // render the same as the live stream.
+
+  it("drops a lone 8-character `</think>` text delta and appends the following answer", () => {
+    let messages: ChatLine[] = [];
+    messages = applyTranscriptEvent(messages, { type: "assistant.thinking.delta", text: "step 1" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.thinking.delta", text: " step 2" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "</think>" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "final answer" }) ?? messages;
+
+    expect(messages).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "step 1 step 2" }, { type: "text", text: "final answer" }] },
+    ]);
+  });
+
+  it("does not produce a fragment assistant card from a stray `</think>` text delta", () => {
+    let messages: ChatLine[] = [];
+    messages = applyTranscriptEvent(messages, { type: "assistant.thinking.delta", text: "let me think" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "</think>" }) ?? messages;
+
+    expect(messages).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "let me think" }] },
+    ]);
+  });
+
+  it("does not create a card when the very first assistant delta is `</think>` (empty reasoning wire case)", () => {
+    let messages: ChatLine[] = [];
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "</think>" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "final answer" }) ?? messages;
+
+    expect(messages).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "final answer" }] },
+    ]);
+  });
+
+  it("renders the persisted history identically to the live stream (no `</think>` visible, final answer exactly once)", () => {
+    const persistedMessage = {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "step 1 step 2" },
+        { type: "text", text: "</think>final answer" },
+      ],
+      timestamp: "2026-05-09T12:00:00.000Z",
+      provider: "test",
+      model: "model",
+    };
+
+    expect(applyTranscriptEvent([], { type: "message.end", message: persistedMessage })).toEqual([
+      {
+        role: "assistant",
+        parts: [{ type: "thinking", text: "step 1 step 2" }, { type: "text", text: "final answer" }],
+        meta: { timestamp: "2026-05-09T12:00:00.000Z", model: { provider: "test", id: "model" } },
+      },
+    ]);
+  });
+
+  it("replaces the streamed assistant message with the persisted one even after a `</think>` leak in the stream", () => {
+    let messages: ChatLine[] = [];
+    messages = applyTranscriptEvent(messages, { type: "assistant.thinking.delta", text: "step 1" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "</think>" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "partial" }) ?? messages;
+
+    expect(messages).toEqual([
+      { role: "assistant", parts: [{ type: "thinking", text: "step 1" }, { type: "text", text: "partial" }] },
+    ]);
+
+    expect(applyTranscriptEvent(messages, {
+      type: "message.end",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "step 1" },
+          { type: "text", text: "</think>partial" },
+        ],
+        timestamp: "2026-05-09T12:00:00.000Z",
+        provider: "test",
+        model: "model",
+      },
+    })).toEqual([
+      {
+        role: "assistant",
+        parts: [{ type: "thinking", text: "step 1" }, { type: "text", text: "partial" }],
+        meta: { timestamp: "2026-05-09T12:00:00.000Z", model: { provider: "test", id: "model" } },
+      },
+    ]);
+  });
+
+  it("does not scrub `</think>` from user prompts or tool result streams", () => {
+    let messages: ChatLine[] = [];
+    messages = applyTranscriptEvent(messages, { type: "message.append", message: { role: "user", content: "use </think> as a delimiter" } }) ?? messages;
+    expect(messages).toEqual([
+      textMessage("user", "use </think> as a delimiter"),
+    ]);
+  });
+});

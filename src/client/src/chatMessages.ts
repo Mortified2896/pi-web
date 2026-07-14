@@ -1,3 +1,8 @@
+import {
+  createReasoningProtocolParser,
+  scrubReasoningProtocol,
+  stripLeadingReasoningProtocol,
+} from "./reasoningProtocol";
 import type { ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./components/shared";
 
 export function normalizeMessages(messages: unknown[]): ChatLine[] {
@@ -13,8 +18,47 @@ export function withMessageMeta(line: ChatLine, rawMessage: unknown): ChatLine {
   return meta === undefined ? line : { ...line, meta };
 }
 
+// Per-message stateful parser for live assistant streaming. Keyed by the
+// ChatLine index it was created on so that tool calls / user turns reset
+// the parser. Stored as a module-level WeakMap so we don't have to thread
+// state through every caller in chatTranscript.ts. Cleared whenever the
+// owning message is replaced, removed, or finalized.
+const assistantStreamParsers = new WeakMap<ChatLine, ReturnType<typeof createReasoningProtocolParser>>();
+
+function getOrCreateAssistantParser(message: ChatLine): ReturnType<typeof createReasoningProtocolParser> {
+  let parser = assistantStreamParsers.get(message);
+  if (parser === undefined) {
+    parser = createReasoningProtocolParser();
+    assistantStreamParsers.set(message, parser);
+  }
+  return parser;
+}
+
 export function appendText(messages: ChatLine[], role: ChatLine["role"], text: string): ChatLine[] {
   if (text === "") return messages;
+  if (role !== "assistant") {
+    // User, tool, and shell text passes through verbatim: a user prompt or
+    // tool result may legitimately contain the literal string
+    // `</thinking>` and must never be scrubbed.
+    return appendRawText(messages, role, text);
+  }
+  // Assistant text: route through the streaming parser so that a literal
+  // `</thinking>` arriving as the first text delta after reasoning_content
+  // (or split across chunk boundaries) is dropped instead of leaking.
+  const last = messages.at(-1);
+  if (last?.role !== "assistant") {
+    // New assistant message — create a parser and consume the chunk.
+    const newMessage: ChatLine = { role: "assistant", parts: [] };
+    const parser = getOrCreateAssistantParser(newMessage);
+    const out = parser.feed(text);
+    return finishAssistantChunk([...messages, newMessage], newMessage, out);
+  }
+  const parser = getOrCreateAssistantParser(last);
+  const out = parser.feed(text);
+  return finishAssistantChunk(messages, last, out);
+}
+
+function appendRawText(messages: ChatLine[], role: ChatLine["role"], text: string): ChatLine[] {
   const last = messages.at(-1);
   const lastPart = last?.parts.at(-1);
   if (last?.role === role && lastPart?.type === "text") {
@@ -27,25 +71,132 @@ export function appendText(messages: ChatLine[], role: ChatLine["role"], text: s
   return [...messages, textMessage(role, text)];
 }
 
+/**
+ * Apply a parser-emitted chunk to the assistant message. The parser may
+ * emit a `thinking` delta (e.g. when an in-stream `<think>` opens a
+ * reasoning block on the answer side) and/or an `answer` delta (e.g.
+ * after a `</think>` closes the block, or for plain answer text). Both
+ * deltas must land on the same assistant message — we never insert a
+ * new message mid-stream.
+ */
+function finishAssistantChunk(
+  messages: ChatLine[],
+  message: ChatLine,
+  out: { thinking: string; answer: string },
+): ChatLine[] {
+  if (out.thinking === "" && out.answer === "") {
+    // The parser dropped the chunk entirely (e.g. a lone `</thinking>` tag).
+    // If the assistant message was created earlier in this same call but is
+    // still empty, do not commit it to the list — the user would otherwise
+    // see a card whose only visible text was the dropped protocol marker.
+    if (message.parts.length === 0) {
+      const index = messages.indexOf(message);
+      if (index >= 0) {
+        const next = messages.slice();
+        next.splice(index, 1);
+        assistantStreamParsers.delete(message);
+        return next;
+      }
+    }
+    return messages;
+  }
+  // Build the new parts: start from the message's current parts and append
+  // whichever deltas the parser emitted, preserving order. We do not
+  // collapse the existing trailing thinking/text part here because the
+  // parser has already decided which side the delta belongs on.
+  let parts: ChatPart[] = message.parts.slice();
+  if (out.thinking !== "") {
+    const lastPart = parts.at(-1);
+    if (lastPart?.type === "thinking") {
+      parts = [...parts.slice(0, -1), { ...lastPart, text: lastPart.text + out.thinking }];
+    } else {
+      parts = [...parts, { type: "thinking", text: out.thinking }];
+    }
+  }
+  if (out.answer !== "") {
+    const lastPart = parts.at(-1);
+    if (lastPart?.type === "text") {
+      parts = [...parts.slice(0, -1), { ...lastPart, text: lastPart.text + out.answer }];
+    } else {
+      parts = [...parts, { type: "text", text: out.answer }];
+    }
+  }
+  const updated: ChatLine = { ...message, parts };
+  return replaceAssistantMessage(messages, message, updated);
+}
+
+function replaceAssistantMessage(messages: ChatLine[], previous: ChatLine, next: ChatLine): ChatLine[] {
+  const index = messages.indexOf(previous);
+  if (index < 0) {
+    // Parser was created for a ChatLine that is no longer in the list
+    // (e.g. message was replaced by the final-event handler). Re-anchor
+    // the parser to the new line so subsequent deltas still work.
+    const parser = assistantStreamParsers.get(previous);
+    assistantStreamParsers.delete(previous);
+    if (parser !== undefined) {
+      assistantStreamParsers.set(next, parser);
+    } else {
+      assistantStreamParsers.set(next, createReasoningProtocolParser());
+    }
+    return [...messages, next];
+  }
+  // Re-key the existing parser to the new ChatLine reference so its
+  // accumulated state (pending tag prefixes, dropCandidate flag, side
+  // machine state) survives the in-place replacement.
+  const parser = assistantStreamParsers.get(previous);
+  assistantStreamParsers.delete(previous);
+  if (parser !== undefined) {
+    assistantStreamParsers.set(next, parser);
+  } else {
+    assistantStreamParsers.set(next, createReasoningProtocolParser());
+  }
+  return [...messages.slice(0, index), next, ...messages.slice(index + 1)];
+}
+
 export function appendThinking(messages: ChatLine[], text: string): ChatLine[] {
   if (text === "") return messages;
+  // Defensive: scrub stray protocol markers from streamed reasoning
+  // content. The streaming parser already routes `<think>` and
+  // `</think>` markers as the side-switch boundaries, so by the time
+  // text reaches appendThinking it should never contain a literal
+  // `<think>` or `</thinking>`. We scrub here as a belt-and-braces guard
+  // so a malformed model that emits `</thinking>` as a thinking delta
+  // (instead of a text delta) does not leak.
+  const cleaned = scrubReasoningProtocol(text);
+  if (cleaned === "") return messages;
   const last = messages.at(-1);
   const lastPart = last?.parts.at(-1);
   if (last?.role === "assistant" && lastPart?.type === "thinking") {
+    const previous = last;
+    const next: ChatLine = { ...last, parts: [...last.parts.slice(0, -1), { ...lastPart, text: lastPart.text + cleaned }] };
+    rekeyAssistantParser(previous, next);
     return [
       ...messages.slice(0, -1),
-      { ...last, parts: [...last.parts.slice(0, -1), { ...lastPart, text: lastPart.text + text }] },
+      next,
     ];
   }
-  if (last?.role === "assistant") return [...messages.slice(0, -1), { ...last, parts: [...last.parts, { type: "thinking", text }] }];
-  return [...messages, { role: "assistant", parts: [{ type: "thinking", text }] }];
+  if (last?.role === "assistant") {
+    const previous = last;
+    const next: ChatLine = { ...last, parts: [...last.parts, { type: "thinking", text: cleaned }] };
+    rekeyAssistantParser(previous, next);
+    return [...messages.slice(0, -1), next];
+  }
+  return [...messages, { role: "assistant", parts: [{ type: "thinking", text: cleaned }] }];
+}
+
+/** Re-anchor the per-message streaming parser to a replacement ChatLine. */
+function rekeyAssistantParser(previous: ChatLine, next: ChatLine): void {
+  const parser = assistantStreamParsers.get(previous);
+  if (parser === undefined) return;
+  assistantStreamParsers.delete(previous);
+  assistantStreamParsers.set(next, parser);
 }
 
 export function normalizeMessage(message: unknown): ChatLine[] {
   if (isChatLine(message)) return [message];
   if (getString(message, "role") === "bashExecution") return [withMessageMeta(normalizeBashExecution(message), message)];
   const role = normalizeRole(getString(message, "role"));
-  const parts = normalizeContent(getProperty(message, "content"), message);
+  const parts = normalizeContent(getProperty(message, "content"), message, role);
   const skillLines = role === "user" ? normalizeSkillInvocation(parts) : undefined;
   if (skillLines !== undefined) return skillLines.map((line) => withMessageMeta(line, message));
   const source = normalizeSource(message);
@@ -147,17 +298,30 @@ function normalizeRole(role: unknown): ChatLine["role"] {
   return "system";
 }
 
-function normalizeContent(content: unknown, message: unknown): ChatPart[] {
+function normalizeContent(content: unknown, message: unknown, role: ChatLine["role"]): ChatPart[] {
   if (typeof content === "string") return content !== "" ? [{ type: "text", text: content }] : [];
   if (!Array.isArray(content)) return objectFallback(content);
 
   return content.flatMap((part): ChatPart[] => {
     const type = getString(part, "type");
     const text = getString(part, "text");
-    if (type === "text") return text !== undefined && text !== "" ? [{ type: "text", text }] : [];
+    if (type === "text") {
+      if (text === undefined || text === "") return [];
+      // Some providers (notably MiniMax-M3 served through OmniRoute's
+      // auto/best-coding combo) emit a literal `</thinking>` text delta
+      // after the reasoning_content deltas. Strip it on persisted reload
+      // so the user-visible conversation never contains the raw tag.
+      const cleaned = role === "assistant" ? stripLeadingReasoningProtocol(text) : text;
+      return cleaned !== "" ? [{ type: "text", text: cleaned }] : [];
+    }
     if (type === "thinking") {
       const thinking = getString(part, "thinking") ?? text;
-      return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking }] : [];
+      if (thinking === undefined || thinking === "") return [];
+      // Defensive: scrub any stray protocol markers from the reasoning
+      // text on persisted reload so the rendered thinking panel never
+      // contains `<think>` or `</thinking>` literals.
+      const cleaned = scrubReasoningProtocol(thinking);
+      return cleaned !== "" ? [{ type: "thinking", text: cleaned }] : [];
     }
     if (type === "toolCall") {
       const toolName = getString(part, "name") ?? "tool";
