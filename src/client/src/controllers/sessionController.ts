@@ -10,6 +10,7 @@ import { fileCompletionInsertText } from "../promptCompletions";
 import { SessionSocket, type GlobalSessionEvent, type SessionUiEvent } from "../sessionSocket";
 import { isArchivableSessionInfo, isTransientNewSessionInfo, sessionPersistenceOptionsForRuntime } from "../sessionPersistence";
 import { isSessionActive } from "../../../shared/activity";
+import { newestActivity } from "../sessionActivity";
 import { PI_WEB_CAPABILITIES, supportsPiWebCapability } from "../../../shared/capabilities";
 import type { PromptAttachmentDelivery } from "../../../shared/apiTypes";
 import { InMemorySessionSelectionMemory, markSessionArchived, markSessionsArchived, selectPreferredSession, selectionAfterArchivingSession, selectionAfterArchivingSessions, shouldDeselectAfterArchivedCollapse, type SessionSelectionMemory } from "./sessionSelection";
@@ -20,7 +21,13 @@ const MESSAGE_PAGE_SIZE = 100;
 const BULK_FALLBACK_CONCURRENCY = 4;
 
 export interface SessionEventSocket {
-  connect(session: SessionRef, onEvent: (event: SessionUiEvent) => void, onReconnect?: () => void, machineId?: string): void;
+  connect(
+    session: SessionRef,
+    onEvent: (event: SessionUiEvent) => void,
+    onReconnect?: () => void,
+    machineId?: string,
+    onConnectionStateChange?: (state: "connecting" | "connected" | "reconnecting" | "disconnected") => void,
+  ): void;
   setHandler(onEvent: (event: SessionUiEvent) => void): void;
   close(): void;
 }
@@ -117,7 +124,7 @@ export class SessionController {
     // session must not cancel the in-flight upload indicator of the session
     // that is still sending; the per-session entry is cleared by send()'s
     // finally block when the request settles.
-    this.setState({ selectedSession: undefined, messages: [], messagePageStart: 0, messagePageEnd: 0, messagePageTotal: 0, isLoadingEarlierMessages: false, isReceivingPartialStream: false, status: undefined, activity: undefined, availableThinkingLevels: [] });
+    this.setState({ selectedSession: undefined, messages: [], messagePageStart: 0, messagePageEnd: 0, messagePageTotal: 0, isLoadingEarlierMessages: false, isReceivingPartialStream: false, status: undefined, activity: undefined, sessionConnectionState: "disconnected", availableThinkingLevels: [] });
   }
 
   deselectSession(options?: { forgetRememberedSelection?: boolean | undefined; updateUrl?: boolean | undefined }) {
@@ -170,6 +177,7 @@ export class SessionController {
       ...cached,
       isLoadingEarlierMessages: false,
       isReceivingPartialStream: false,
+      sessionConnectionState: "connecting",
       status: session.archived === true ? undefined : this.getState().sessionStatuses[session.id],
       activity: session.archived === true ? undefined : this.getState().sessionActivities[session.id],
       availableThinkingLevels: [],
@@ -189,6 +197,10 @@ export class SessionController {
         (event) => buffered.push(event),
         () => { void this.refreshSelectedSession(session.id); },
         selectedMachineId(this.getState()),
+        (connection) => {
+          if (seq !== this.selectionSeq || this.getState().selectedSession?.id !== session.id) return;
+          this.setState({ sessionConnectionState: connection });
+        },
       );
       const machineId = selectedMachineId(this.getState());
       await this.requestSelectedSessionRefresh({ session, machineId, selectionSeq: seq });
@@ -757,10 +769,12 @@ export class SessionController {
       ]);
       if (!this.isCurrentRefreshTarget(target)) return;
       const history = this.transcripts.mergeHistory(key, page);
+      const hydratedActivity = newestActivity(this.getState().sessionActivities[target.session.id], status.activity);
       this.setState({
         ...history,
         status,
-        activity: this.getState().sessionActivities[target.session.id],
+        activity: hydratedActivity,
+        ...(hydratedActivity === undefined ? {} : { sessionActivities: { ...this.getState().sessionActivities, [target.session.id]: hydratedActivity } }),
         ...this.setStreamCatchup(status.isStreaming ? target.session.id : undefined),
       });
       this.applyStatus(status);
@@ -857,6 +871,7 @@ export class SessionController {
       isReceivingPartialStream: false,
       status: undefined,
       activity,
+      sessionConnectionState: "disconnected",
       availableThinkingLevels: [],
       ...(activity === undefined ? {} : { sessionActivities: { ...state.sessionActivities, [session.id]: activity } }),
       error: "",
@@ -1027,21 +1042,30 @@ export class SessionController {
   }
 
   private applyActivity(activity: SessionActivity) {
+    const state = this.getState();
+    const current = newestActivity(state.sessionActivities[activity.sessionId], state.sessionStatuses[activity.sessionId]?.activity);
+    const next = newestActivity(current, activity);
+    if (next === undefined || next === current) return;
     this.setState({
-      sessionActivities: { ...this.getState().sessionActivities, [activity.sessionId]: activity },
-      activity: this.getState().selectedSession?.id === activity.sessionId ? activity : this.getState().activity,
+      sessionActivities: { ...state.sessionActivities, [activity.sessionId]: next },
+      activity: state.selectedSession?.id === activity.sessionId ? next : state.activity,
     });
   }
 
   private applyStatus(status: SessionStatus) {
     const state = this.getState();
-    const clearsStaleActivity = state.sessionActivities[status.sessionId]?.phase === "active" && !isSessionActive(status);
+    const currentActivity = newestActivity(state.sessionActivities[status.sessionId], state.selectedSession?.id === status.sessionId ? state.activity : undefined);
+    const nextActivity = newestActivity(currentActivity, status.activity);
+    const clearsStaleActivity = nextActivity?.phase === "active" && !isSessionActive(status, status.activity);
+    const nextSessionActivities = clearsStaleActivity
+      ? omitSessionActivity(state.sessionActivities, status.sessionId)
+      : nextActivity === undefined ? state.sessionActivities : { ...state.sessionActivities, [status.sessionId]: nextActivity };
     this.setState({
       sessionStatuses: { ...state.sessionStatuses, [status.sessionId]: status },
       ...sessionMessageCountPatch(state, status.sessionId, status.messageCount),
-      ...(clearsStaleActivity ? { sessionActivities: omitSessionActivity(state.sessionActivities, status.sessionId) } : {}),
+      ...(nextSessionActivities !== state.sessionActivities ? { sessionActivities: nextSessionActivities } : {}),
       status: state.selectedSession?.id === status.sessionId ? status : state.status,
-      activity: state.selectedSession?.id === status.sessionId && clearsStaleActivity ? undefined : state.activity,
+      activity: state.selectedSession?.id === status.sessionId ? (clearsStaleActivity ? undefined : nextActivity) : state.activity,
     });
     if (!status.isStreaming) this.finishStreamCatchup(status.sessionId);
   }

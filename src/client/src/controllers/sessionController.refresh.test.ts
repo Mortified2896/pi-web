@@ -63,6 +63,39 @@ describe("SessionController selected-session refresh", () => {
     expect(state.status?.messageCount).toBe(2);
   });
 
+  it("hydrates running-command activity during selected-session reload", async () => {
+    const running = {
+      sessionId: oldSession.id,
+      phase: "active" as const,
+      label: "running command",
+      state: "running-command" as const,
+      at: "2026-07-18T12:00:05.000Z",
+      startedAt: "2026-07-18T12:00:00.000Z",
+      abortable: true,
+      sequence: 4,
+      toolCallId: "bash-1",
+    };
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession] };
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      messages: () => Promise.resolve(page("partial command output", 1)),
+      status: () => Promise.resolve({ ...status(oldSession.id), isStreaming: true, activity: running }),
+    };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { api, socket: new FakeSocket() },
+    );
+
+    await controller.refreshSelectedSession();
+
+    expect(state.status?.activity).toEqual(running);
+    expect(state.activity).toEqual(running);
+    expect(state.sessionActivities[oldSession.id]).toEqual(running);
+  });
+
   it("does not apply an older refresh after the user selects another session", async () => {
     const stalePage = deferred<MessagePage>();
     const staleStatus = deferred<SessionStatus>();

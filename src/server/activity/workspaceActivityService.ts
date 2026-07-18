@@ -26,7 +26,8 @@ export class WorkspaceActivityService {
     const record = this.sessions.get(status.sessionId) ?? { cwd };
     record.cwd = cwd;
     record.status = status;
-    if (!isSessionActive(status) && record.activity?.phase === "active") delete record.activity;
+    if (status.activity !== undefined) record.activity = status.activity;
+    if (!isSessionActive(status, record.activity) && record.activity?.phase === "active") delete record.activity;
     this.sessions.set(status.sessionId, record);
     this.pruneIdleSession(status.sessionId);
     this.publishChangedCwds(previousCwd, cwd);

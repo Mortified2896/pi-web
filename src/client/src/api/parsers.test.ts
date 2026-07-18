@@ -165,6 +165,18 @@ describe("API parsers", () => {
   });
 
   it("validates session status including optional model and nullable context usage", () => {
+    const activity = {
+      sessionId: "s1",
+      phase: "active" as const,
+      label: "running command",
+      state: "running-command" as const,
+      at: "2026-07-18T12:00:05.000Z",
+      startedAt: "2026-07-18T12:00:00.000Z",
+      sequence: 7,
+      abortable: true,
+      toolCallId: "bash-1",
+      toolName: "bash",
+    };
     expect(parseSessionStatus({
       sessionId: "s1",
       persisted: true,
@@ -173,6 +185,7 @@ describe("API parsers", () => {
       isBashRunning: false,
       pendingMessageCount: 2,
       queuedMessages: [{ kind: "steer", text: "adjust this" }, { kind: "followUp", text: "then do that" }],
+      activity,
       messageCount: 7,
       tokens: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
       cost: 0.12,
@@ -187,6 +200,7 @@ describe("API parsers", () => {
       isBashRunning: false,
       pendingMessageCount: 2,
       queuedMessages: [{ kind: "steer", text: "adjust this" }, { kind: "followUp", text: "then do that" }],
+      activity,
       messageCount: 7,
       tokens: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
       cost: 0.12,
