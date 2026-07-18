@@ -272,12 +272,38 @@ export interface SessionCleanupExecuteResponse extends SessionCleanupPreviewResp
   deletedSessionIds: string[];
 }
 
+export type SessionActivityState =
+  | "idle"
+  | "thinking"
+  | "responding"
+  | "running-tool"
+  | "running-command"
+  | "waiting-permission"
+  | "waiting-input"
+  | "interrupting"
+  | "completed"
+  | "failed"
+  | "disconnected"
+  | "unknown";
+
 export interface SessionActivity {
   sessionId: string;
   phase: "active" | "idle" | "error";
   label: string;
   detail?: string;
   at: string;
+  /** Structured state used by current clients; absent on older PiWeb runtimes. */
+  state?: SessionActivityState;
+  /** Start of the current uninterrupted activity state, used for elapsed time. */
+  startedAt?: string;
+  /** Monotonic within one session-daemon runtime, for stale snapshot protection. */
+  sequence?: number;
+  /** Whether the daemon can currently accept an interrupt for this work. */
+  abortable?: boolean;
+  turnId?: string;
+  toolCallId?: string;
+  toolName?: string;
+  requestId?: string;
 }
 
 export interface QueuedSessionMessage {
@@ -392,6 +418,8 @@ export interface SessionStatus {
   isBashRunning: boolean;
   pendingMessageCount: number;
   queuedMessages: QueuedSessionMessage[];
+  /** Authoritative daemon activity snapshot for reload and reconnect recovery. */
+  activity?: SessionActivity;
   messageCount?: number;
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
   cost: number;

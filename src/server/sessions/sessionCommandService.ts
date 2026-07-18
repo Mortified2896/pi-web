@@ -67,6 +67,11 @@ interface PendingCommandSelect {
 export class SessionCommandService<TSession extends CommandSession = CommandSession> {
   private readonly pendingSelects = new Map<string, PendingCommandSelect>();
 
+  pendingRequest(sessionId: string): { requestId: string; kind: "input" } | undefined {
+    const entry = [...this.pendingSelects.entries()].find(([, pending]) => pending.sessionId === sessionId);
+    return entry === undefined ? undefined : { requestId: entry[0], kind: "input" };
+  }
+
   constructor(
     private readonly getActive: GetCommandActiveSession<TSession>,
     private readonly prompt: (sessionId: string, text: string) => Promise<void>,

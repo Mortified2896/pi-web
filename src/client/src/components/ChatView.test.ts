@@ -2,6 +2,7 @@ import type { TemplateResult } from "lit";
 import { describe, expect, it } from "vitest";
 import type { ChatLine } from "./shared";
 import { ChatView, chatMessageMetadataLabel, chatQueuedMessageSections } from "./ChatView";
+import type { SessionActivity } from "../api";
 
 describe("chatQueuedMessageSections", () => {
   it("labels client-side pending-start sends separately from server queued messages", () => {
@@ -35,6 +36,50 @@ describe("chatMessageMetadataLabel", () => {
       parts: [],
       meta: { timestamp, model: { provider: "provider", id: "model" } },
     })).toBe(`${formattedTimestamp} · provider/model`);
+  });
+});
+
+describe("ChatView activity dock", () => {
+  it("renders an accessible running-command label and elapsed time", () => {
+    const view = new ChatView();
+    view.activity = runningCommandActivity();
+    Reflect.set(view, "activityNow", Date.parse("2026-07-18T12:02:14.000Z"));
+
+    const dock = renderActivityDock(view);
+    const markup = templateStaticMarkup(dock);
+
+    expect(markup).toContain('aria-live="polite"');
+    expect(markup).toContain('role="status"');
+    expect(markup).toContain('aria-atomic="true"');
+    expect(markup).toContain('data-activity-state=');
+    expect(templateValues(dock)).toContain("running-command");
+    expect(templateValues(dock)).toContain("Running command… 02:14");
+  });
+
+  it("does not display raw command details", () => {
+    const view = new ChatView();
+    view.activity = runningCommandActivity({ detail: "printf secret; sleep 999" });
+    const dock = renderActivityDock(view);
+
+    expect(templateValues(dock).some((value) => typeof value === "string" && value.startsWith("Running command…"))).toBe(true);
+    expect(JSON.stringify(templateValues(dock))).not.toContain("printf secret");
+  });
+
+  it("labels a reconnecting transport as active instead of idle", () => {
+    const view = new ChatView();
+    view.activity = {
+      sessionId: "session-1",
+      phase: "active",
+      label: "reconnecting",
+      state: "disconnected",
+      at: "2026-07-18T12:00:00.000Z",
+      startedAt: "2026-07-18T12:00:00.000Z",
+      abortable: false,
+    };
+
+    const dock = renderActivityDock(view);
+    expect(templateValues(dock)).toContain("Reconnecting…");
+    expect(templateValues(dock)).toContain("activity-dock active");
   });
 });
 
@@ -97,6 +142,27 @@ describe("ChatView technical-event groups", () => {
     expect(templateValues(live)).toContain("live events");
   });
 });
+
+function renderActivityDock(view: ChatView): TemplateResult {
+  const method: unknown = Reflect.get(view, "renderActivityDock");
+  if (typeof method !== "function") throw new Error("ChatView.renderActivityDock is not callable");
+  const result: unknown = Reflect.apply(method, view, []);
+  if (!isTemplateResult(result)) throw new Error("Expected an activity dock template");
+  return result;
+}
+
+function runningCommandActivity(patch: Partial<SessionActivity> = {}): SessionActivity {
+  return {
+    sessionId: "session-1",
+    phase: "active",
+    label: "running command",
+    state: "running-command",
+    at: "2026-07-18T12:00:00.000Z",
+    startedAt: "2026-07-18T12:00:00.000Z",
+    abortable: true,
+    ...patch,
+  };
+}
 
 interface GroupBodyRenderCall {
   messages: ChatLine[];

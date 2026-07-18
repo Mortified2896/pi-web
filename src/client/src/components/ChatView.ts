@@ -7,6 +7,7 @@ import { writeClipboardText } from "../clipboard";
 import { capturePrependScrollAnchor, PREPEND_RESTORE_SETTLE_FRAMES, restorePrependScrollAnchor, type PrependScrollAnchor } from "../chatScrollAnchoring";
 import { shouldRequestEarlierMessages } from "../chatHistoryLoading";
 import { ChatScrollController, distanceFromScrollBottom, findFirstVisibleArticle, isNearScrollBottom, type ChatAnchorScrollPosition, type ChatScrollRestoreResult } from "../chatScrollPosition";
+import { sessionActivityElapsedMs, sessionActivityLabel, formatActivityElapsed, isActivityActive } from "../sessionActivity";
 import type { QueuedSessionMessage, SessionActivity, SessionStatus } from "../api";
 import type { ChatLine, ChatPart } from "./shared";
 import { chatStyles } from "./shared";
@@ -116,6 +117,8 @@ export class ChatView extends LitElement {
   private restoreScrollFrame: number | undefined;
   private prependRestoreToken = 0;
   @state() private loadMoreRequested = false;
+  @state() private activityNow = Date.now();
+  private activityTimer: number | undefined;
   private readonly onViewportResize = () => {
     if (this.pinnedToBottom) this.scrollToBottom();
     else this.lastClientHeight = this.chat?.clientHeight ?? 0;
@@ -129,6 +132,7 @@ export class ChatView extends LitElement {
     window.addEventListener("resize", this.onViewportResize);
     window.addEventListener("pagehide", this.onPageHide);
     window.visualViewport?.addEventListener("resize", this.onViewportResize);
+    this.syncActivityTimer();
   }
 
   protected override firstUpdated(): void {
@@ -136,6 +140,7 @@ export class ChatView extends LitElement {
   }
 
   override disconnectedCallback(): void {
+    this.clearActivityTimer();
     this.saveScrollPosition();
     this.scrollController.dispose();
     this.prependRestoreToken += 1;
@@ -184,6 +189,7 @@ export class ChatView extends LitElement {
   }
 
   protected override updated(changed: Map<string, unknown>): void {
+    if (changed.has("activity") || changed.has("status") || changed.has("isSendingPrompt")) this.syncActivityTimer();
     if (changed.has("loadingMore") && !this.loadingMore) this.loadMoreRequested = false;
     if (changed.has("hasMore") && !this.hasMore) this.loadMoreRequested = false;
     if (changed.has("sessionId")) this.restoreScrollPosition();
@@ -244,13 +250,13 @@ export class ChatView extends LitElement {
         </div>
       `;
     }
-    const state = this.activityState();
-    if (state === undefined) return null;
-    const active = state !== "idle" || this.activity?.phase === "active";
+    const activity = this.activity;
+    if (activity === undefined) return null;
+    const active = isActivityActive(activity) || activity.state === "disconnected" || activity.state === "unknown";
     return html`
-      <div class=${active ? "activity-dock active" : "activity-dock"} aria-live="polite">
-        <span class="dot"></span>
-        <span class="activity-text">${this.activityText(state)}</span>
+      <div class=${active ? "activity-dock active" : "activity-dock"} aria-live="polite" role="status" aria-atomic="true" data-activity-state=${activity.state ?? activity.phase}>
+        <span class="dot" aria-hidden="true"></span>
+        <span class="activity-text">${this.activityDisplayText(activity)}</span>
       </div>
     `;
   }
@@ -303,21 +309,26 @@ export class ChatView extends LitElement {
     return this.partialStreamNoticeBody;
   }
 
-  private activityState(): string | undefined {
-    const status = this.status;
-    if (status === undefined) return this.activity?.label;
-    if (status.isCompacting) return "compacting";
-    if (status.isBashRunning) return "bash";
-    if (status.isStreaming) return "running";
-    if (status.pendingMessageCount > 0) return "queued";
-    return "idle";
+  private activityDisplayText(activity: SessionActivity): string {
+    const label = sessionActivityLabel(activity);
+    const elapsed = sessionActivityElapsedMs(activity, this.activityNow);
+    return elapsed !== undefined && elapsed >= 3_000 ? `${label} ${formatActivityElapsed(elapsed)}` : label;
   }
 
-  private activityText(state: string): string {
-    const activity = this.activity;
-    if (activity === undefined) return state;
-    if (state !== "idle" && activity.phase === "idle") return state;
-    return activity.detail !== undefined && activity.detail !== "" ? `${activity.label}: ${activity.detail}` : activity.label;
+  private syncActivityTimer(): void {
+    if (!isActivityActive(this.activity)) {
+      this.clearActivityTimer();
+      return;
+    }
+    if (this.activityTimer !== undefined) return;
+    this.activityNow = Date.now();
+    this.activityTimer = window.setInterval(() => { this.activityNow = Date.now(); }, 1_000);
+  }
+
+  private clearActivityTimer(): void {
+    if (this.activityTimer === undefined) return;
+    window.clearInterval(this.activityTimer);
+    this.activityTimer = undefined;
   }
 
   private renderConversationRail() {
@@ -384,11 +395,12 @@ export class ChatView extends LitElement {
   private renderMessageGroup(messages: ChatLine[], startIndex: number, endIndex: number, defaultOpen: boolean) {
     const disclosureKey = this.groupDisclosureKey(startIndex, endIndex, defaultOpen);
     const open = this.disclosures.isOpen(disclosureKey, defaultOpen);
+    const activityLabel = this.activity !== undefined && isActivityActive(this.activity) ? sessionActivityLabel(this.activity) : undefined;
     return html`
       ${this.renderScrollMarker(this.groupScrollMarkerId(endIndex))}
       <details class=${defaultOpen ? "msg event-group live" : "msg event-group"} data-index=${startIndex} data-scroll-anchor-id=${this.groupAnchorKey(startIndex)} ?open=${open} @toggle=${(event: Event) => { this.onGroupToggle(disclosureKey, event, defaultOpen); }}>
         <summary>
-          <b class="label">${defaultOpen ? "live events" : "events"}</b>
+          <b class="label">${defaultOpen ? `live events${activityLabel === undefined ? "" : ` · ${activityLabel.replace("…", "")}`}` : "events"}</b>
           <span>${summarizeChatGroup(messages)}</span>
         </summary>
         ${open ? this.renderMessageGroupBody(messages, startIndex) : null}

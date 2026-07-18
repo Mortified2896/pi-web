@@ -29,7 +29,8 @@ import { computeEditPreview, type EditPreviewResult } from "./editPreview.js";
 import { createPiSessionManagerGateway } from "./piSessionManagerGateway.js";
 import { attachmentsToInlineImages, saveAttachmentsToWorkspace } from "./attachmentService.js";
 import { parsePromptAttachments } from "../../shared/promptAttachments.js";
-import type { SavedPromptAttachment, SessionBulkArchiveResponse, SessionBulkDeleteArchivedResponse, SessionBulkFailure, SessionBulkMutationRef } from "../../shared/apiTypes.js";
+import type { SavedPromptAttachment, SessionActivity, SessionBulkArchiveResponse, SessionBulkDeleteArchivedResponse, SessionBulkFailure, SessionBulkMutationRef } from "../../shared/apiTypes.js";
+import { SessionActivityTracker, type SessionActivityTransition } from "./sessionActivityTracker.js";
 
 import { canonicalizeStoredCwd, cwdPathsEqual } from "../workingDirectory.js";
 import type { WorkspaceActivityService } from "../activity/workspaceActivityService.js";
@@ -46,6 +47,7 @@ import type { SpawnTargetDecision, SpawnTargetResolver } from "./spawnTargetReso
  */
 export interface PiSessionLogger {
   info(details: Record<string, unknown>, message: string): void;
+  debug?(details: Record<string, unknown>, message: string): void;
 }
 
 const noopLogger: PiSessionLogger = { info() { /* no-op */ } };
@@ -410,7 +412,7 @@ export interface PiSessionServiceDependencies {
 export class PiSessionService {
   private readonly active = new Map<string, ActiveSession<PiSessionRuntime>>();
   private readonly pendingSessionOpens = new Map<string, PendingSessionOpen>();
-  private readonly activities = new Map<string, { phase: "active" | "idle" | "error"; label: string; detail?: string; at: string }>();
+  private readonly activityTracker: SessionActivityTracker;
   private readonly heartbeat: NodeJS.Timeout;
   private readonly commandService: SessionCommandService<PiAgentSession>;
   private readonly compactionPromptQueues = new Map<string, QueuedPrompt[]>();
@@ -449,6 +451,7 @@ export class PiSessionService {
     this.spawnTargets = deps.spawnTargets;
     this.logger = deps.logger ?? noopLogger;
     this.now = deps.now ?? (() => new Date());
+    this.activityTracker = new SessionActivityTracker({ now: this.now });
     // Subsessions are a beta capability gated behind their own flag, and they
     // also require the spawn capability (they share its project-scope resolver).
     const subsessionsActive = this.spawnTargets !== undefined && deps.subsessionsEnabled === true;
@@ -473,11 +476,11 @@ export class PiSessionService {
       events,
       {
         onCompactionStart: (session) => {
-          this.publishActivity(session, "compacting", "active");
+          this.publishMarkedActivity(session, "thinking", "active", "compacting history", undefined, "compaction.start");
           this.publishStatus(session);
         },
         onCompactionEnd: (session, result, detail) => {
-          this.publishActivity(session, result === "success" ? "compaction complete" : "compaction failed", result === "success" ? "idle" : "error", detail);
+          this.publishMarkedActivity(session, result === "success" ? "completed" : "failed", result === "success" ? "idle" : "error", result === "success" ? "compaction complete" : "compaction failed", detail, "compaction.end");
           this.publishStatus(session);
         },
         reloadSession: (session) => this.reloadSessionRuntime(session),
@@ -544,7 +547,7 @@ export class PiSessionService {
     const activeSessions = Array.from(new Set(this.active.values()));
     this.active.clear();
     this.pendingSessionOpens.clear();
-    this.activities.clear();
+    for (const active of activeSessions) this.activityTracker.clear(active.runtime.session.sessionId);
     this.compactionPromptQueues.clear();
     this.authLossWarnings.clear();
     this.subsessionParents.clear();
@@ -894,7 +897,7 @@ export class PiSessionService {
 
   private subsessionStatus(session: PiAgentSession): SubsessionStatus {
     if (this.hasActiveWork(session)) return "working";
-    if (this.activities.get(session.sessionId)?.phase === "error") return "error";
+    if (this.statusFromSession(session).activity?.state === "failed") return "error";
     return "idle";
   }
 
@@ -914,7 +917,7 @@ export class PiSessionService {
     }
     if (this.subsessionNotifyArmed.get(childId) !== true) return;
     this.subsessionNotifyArmed.set(childId, false);
-    const status: SubsessionStatus = this.activities.get(childId)?.phase === "error" ? "error" : "idle";
+    const status: SubsessionStatus = this.statusFromSession(session).activity?.state === "failed" ? "error" : "idle";
     const finalText = finalAssistantText(historyMessages(session));
     const preview = finalText === "" ? "(no output)" : truncateForNotification(finalText);
     const text = `Subsession ${childId} stopped working (status: ${status}). Latest output:\n\n${preview}\n\nStatus and latest output are available through check_subsession with sessionId "${childId}"; its full transcript is available through read_subsession.`;
@@ -989,7 +992,7 @@ export class PiSessionService {
       ?? session.modelRegistry.find(provider, modelId);
     if (model === undefined) throw new Error(`Model not found: ${provider}/${modelId}`);
     await session.setModel(model);
-    this.publishActivity(session, `model: ${model.id}`, "idle", model.provider);
+    this.publishMarkedActivity(session, "idle", "idle", `model: ${model.id}`, model.provider, "model.changed");
     this.publishStatus(session);
     return this.statusFromSession(session);
   }
@@ -999,7 +1002,7 @@ export class PiSessionService {
     const session = await this.getOrOpen(ref);
     const result = await session.cycleModel(direction);
     if (result === undefined) throw new Error(session.scopedModels.length > 0 ? "Only one model in scope" : "Only one model available");
-    this.publishActivity(session, `model: ${result.model.id}`, "idle", result.model.provider);
+    this.publishMarkedActivity(session, "idle", "idle", `model: ${result.model.id}`, result.model.provider, "model.changed");
     this.publishStatus(session);
     return this.statusFromSession(session);
   }
@@ -1018,7 +1021,7 @@ export class PiSessionService {
     const match = available.find((candidate) => candidate === level);
     if (match === undefined) throw new Error(`Invalid thinking level: ${level}`);
     session.setThinkingLevel(match);
-    this.publishActivity(session, `thinking: ${session.thinkingLevel}`, "idle");
+    this.publishMarkedActivity(session, "idle", "idle", `thinking: ${session.thinkingLevel}`, undefined, "thinking-level.changed");
     this.publishStatus(session);
     return this.statusFromSession(session);
   }
@@ -1028,7 +1031,7 @@ export class PiSessionService {
     const session = await this.getOrOpen(ref);
     const level = session.cycleThinkingLevel();
     if (level === undefined) throw new Error("Current model does not support thinking");
-    this.publishActivity(session, `thinking: ${level}`, "idle");
+    this.publishMarkedActivity(session, "idle", "idle", `thinking: ${level}`, undefined, "thinking-level.changed");
     this.publishStatus(session);
     return this.statusFromSession(session);
   }
@@ -1064,7 +1067,7 @@ export class PiSessionService {
     const isQueued = session.isStreaming || session.isCompacting;
     const behavior = isQueued ? requestedBehavior ?? "followUp" : undefined;
     if (isQueued && images.length === 0 && this.hasQueuedMessageText(session, promptText)) {
-      this.publishActivity(session, "duplicate queued message ignored", "active");
+      this.publishMarkedActivity(session, "thinking", "active", "duplicate queued message ignored", undefined, "queue.duplicate");
       this.publishStatus(session);
       return;
     }
@@ -1076,12 +1079,12 @@ export class PiSessionService {
   }
 
   private submitPrompt(session: PiAgentSession, text: string, behavior: QueuedPromptKind | undefined, images: ImageContent[] = [], echoUserMessage = true): Promise<void> {
-    this.publishActivity(session, behavior === "steer" ? "steering queued" : behavior === "followUp" ? "message queued" : "prompt accepted", "active");
+    this.publishTransition(session, this.activityTracker.markPromptAccepted(session.sessionId, this.activityRuntimeSnapshot(session)));
     if (behavior === undefined && echoUserMessage) this.events.publish(session.sessionId, { type: "message.append", message: userMessage(text, images) });
     const promptOptions = buildPromptOptions(behavior, images);
     const promptPromise = session.prompt(text, promptOptions).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      this.publishActivity(session, "error", "error", message);
+      this.publishFailedActivity(session, message, "prompt.failed");
       this.events.publish(session.sessionId, { type: "session.error", message });
     });
     void promptPromise;
@@ -1092,7 +1095,7 @@ export class PiSessionService {
     const queue = this.compactionPromptQueues.get(session.sessionId) ?? [];
     queue.push({ kind, text, ...(images.length > 0 ? { images } : {}), ...(echoUserMessage ? {} : { echoUserMessage: false }) });
     this.compactionPromptQueues.set(session.sessionId, queue);
-    this.publishActivity(session, "message queued during compaction", "active");
+    this.publishMarkedActivity(session, "thinking", "active", "message queued during compaction", undefined, "queue.compaction");
     this.publishStatus(session);
   }
 
@@ -1113,11 +1116,11 @@ export class PiSessionService {
     if (!command) throw new Error("Usage: !<shell command>");
     if (session.isBashRunning) throw new Error("A bash command is already running");
 
-    this.publishActivity(session, "running bash", "active", command);
+    this.publishMarkedActivity(session, "running-command", "active", "running command", undefined, "shell.start");
     this.events.publish(session.sessionId, { type: "shell.start", command, excludeFromContext: isExcluded });
     void session.executeBash(command, (chunk) => {
       this.events.publish(session.sessionId, { type: "shell.chunk", chunk });
-      this.publishActivity(session, "running bash", "active", command);
+      this.publishMarkedActivity(session, "running-command", "active", "running command", undefined, "shell.output");
       this.publishStatus(session);
     }, { excludeFromContext: isExcluded }).then((result) => {
       this.events.publish(session.sessionId, {
@@ -1128,13 +1131,13 @@ export class PiSessionService {
         truncated: result.truncated,
         ...(result.fullOutputPath === undefined ? {} : { fullOutputPath: result.fullOutputPath }),
       });
-      this.publishActivity(session, "bash complete", result.exitCode === 0 ? "idle" : "error", command);
+      this.publishMarkedActivity(session, result.exitCode === 0 ? "completed" : "failed", result.exitCode === 0 ? "idle" : "error", result.exitCode === 0 ? "command completed" : "command failed", undefined, "shell.end");
       this.publishStatus(session);
     }).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       this.events.publish(session.sessionId, { type: "shell.end", output: message, isError: true });
       this.events.publish(session.sessionId, { type: "session.error", message });
-      this.publishActivity(session, "bash failed", "error", message);
+      this.publishFailedActivity(session, message, "shell.failed");
       this.publishStatus(session);
     });
   }
@@ -1142,25 +1145,35 @@ export class PiSessionService {
   async runCommand(ref: PiSessionLookup, text: string): Promise<ClientCommandResult> {
     await this.assertWritable(ref);
     const active = await this.getActive(ref);
-    return this.commandService.run(active.runtime.session.sessionId, text);
+    const session = active.runtime.session;
+    const result = await this.commandService.run(session.sessionId, text);
+    if (result.type === "select") {
+      this.publishTransition(session, this.activityTracker.markWaitingInput(session.sessionId, result.requestId, this.activityRuntimeSnapshot(session)));
+      this.publishStatus(session);
+    }
+    return result;
   }
 
   async respondToCommand(ref: PiSessionLookup, requestId: string, value: string): Promise<ClientCommandResult> {
     await this.assertWritable(ref);
     const active = await this.getActive(ref);
-    return this.commandService.respond(active.runtime.session.sessionId, requestId, value);
+    const session = active.runtime.session;
+    const result = await this.commandService.respond(session.sessionId, requestId, value);
+    this.publishMarkedActivity(session, "idle", "idle", "idle", undefined, "input.responded");
+    this.publishStatus(session);
+    return result;
   }
 
   private async reloadSessionRuntime(session: PiAgentSession): Promise<void> {
     if (this.hasActiveWork(session)) throw new Error("Stop current session activity before reloading");
-    this.publishActivity(session, "reloading resources", "active");
+    this.publishMarkedActivity(session, "thinking", "active", "reloading resources", undefined, "reload.start");
     try {
       await session.reload();
-      this.publishActivity(session, "resources reloaded", "idle");
+      this.publishMarkedActivity(session, "completed", "idle", "resources reloaded", undefined, "reload.complete");
       this.publishStatus(session);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      this.publishActivity(session, "reload failed", "error", message);
+      this.publishFailedActivity(session, message, "reload.failed");
       this.events.publish(session.sessionId, { type: "session.error", message });
       this.publishStatus(session);
       throw error;
@@ -1349,8 +1362,9 @@ export class PiSessionService {
     const sessionId = active.runtime.session.sessionId;
     this.clearCompactionPromptQueue(sessionId);
     clearSessionQueue(active.runtime.session);
+    this.publishTransition(active.runtime.session, this.activityTracker.markInterrupting(sessionId, this.activityRuntimeSnapshot(active.runtime.session)));
     await active.runtime.session.abort();
-    this.publishActivity(active.runtime.session, "stopped", "idle");
+    this.publishMarkedActivity(active.runtime.session, "idle", "idle", "idle", undefined, "interrupt.complete");
     this.publishStatus(active.runtime.session);
   }
 
@@ -1551,7 +1565,7 @@ export class PiSessionService {
     const active = this.active.get(sessionId);
     if (!active) return;
     this.active.delete(sessionId);
-    this.activities.delete(sessionId);
+    this.activityTracker.clear(sessionId);
     this.workspaceActivity?.removeSession(sessionId, active.runtime.session.sessionManager.getCwd());
     this.clearAuthLossWarningsForSession(sessionId);
     this.clearCompactionPromptQueue(sessionId);
@@ -1676,7 +1690,7 @@ export class PiSessionService {
       for (const [sessionId, candidate] of this.active.entries()) {
         if (candidate !== active) continue;
         this.active.delete(sessionId);
-        this.activities.delete(sessionId);
+        this.activityTracker.clear(sessionId);
         this.clearAuthLossWarningsForSession(sessionId);
         this.clearCompactionPromptQueue(sessionId);
         removedActive = true;
@@ -1697,7 +1711,7 @@ export class PiSessionService {
     await session.bindExtensions({
       onError: (error) => {
         const message = `${error.extensionPath}: ${error.error}`;
-        this.publishActivity(session, "extension error", "error", message);
+        this.publishFailedActivity(session, message, "extension.failed");
         this.events.publish(session.sessionId, { type: "session.error", message });
       },
     });
@@ -1861,23 +1875,10 @@ export class PiSessionService {
       // the session still reports active work transiently, so the event-driven
       // latch may not fire. The heartbeat re-checks once the session settles.
       this.updateSubsessionTracking(session);
-      const activity = this.activities.get(session.sessionId);
-      if (!this.hasActiveWork(session)) {
-        if (activity?.phase === "active") this.publishStatus(session);
-        continue;
-      }
-      this.publishStatus(session);
-      if (activity?.phase === "active") this.publishActivity(session, activity.label, "active", activity.detail);
-      else this.publishActivity(session, this.activityLabelFromStatus(session), "active");
+      const transition = this.activityTracker.snapshot(session.sessionId, this.activityRuntimeSnapshot(session));
+      if (transition.changed || this.hasActiveWork(session)) this.publishTransition(session, transition);
+      this.publishStatus(session, transition.current);
     }
-  }
-
-  private activityLabelFromStatus(session: PiAgentSession): string {
-    if (session.isCompacting) return "compacting";
-    if (session.isBashRunning) return "running bash";
-    if (session.isStreaming) return "agent running";
-    if (this.pendingMessageCount(session) > 0) return "queued";
-    return "active";
   }
 
   private hasActiveWork(session: PiAgentSession): boolean {
@@ -1885,65 +1886,69 @@ export class PiSessionService {
   }
 
   private publishActivityForEvent(session: PiAgentSession, event: unknown): void {
-    const eventType = getString(event, "type");
-    if (eventType === undefined) return;
-    if (eventType === "agent_start") { this.publishActivity(session, "agent running", "active"); return; }
-    if (eventType === "agent_end") {
-      this.publishActivity(session, "idle", "idle");
-      setTimeout(() => {
-        this.publishActivity(session, "idle", "idle");
-        this.publishStatus(session);
-      }, 250);
-      return;
-    }
-    if (eventType === "turn_end") { this.publishActivity(session, "turn complete", "idle"); return; }
-    if (eventType === "message_start") { this.publishActivity(session, "message started", "active"); return; }
-    if (eventType === "message_end") { this.publishActivity(session, "message complete", "idle"); return; }
-    if (eventType === "message_update") { this.publishActivity(session, "receiving response", "active"); return; }
-    if (eventType === "tool_execution_start") { this.publishActivity(session, "running tool", "active", getString(event, "toolName")); return; }
-    if (eventType === "tool_execution_end") {
-      const isError = getBoolean(event, "isError") === true;
-      this.publishActivity(session, isError ? "tool failed" : "tool complete", isError ? "error" : "idle", getString(event, "toolName"));
-      return;
-    }
-    if (eventType === "bash_execution_start") { this.publishActivity(session, "running bash", "active"); return; }
-    if (eventType === "bash_execution_end") { this.publishActivity(session, "bash complete", "idle"); return; }
-    if (this.hasActiveWork(session)) this.publishActivity(session, eventType.replaceAll("_", " "), "active");
+    const transition = this.activityTracker.applyEvent(session.sessionId, event, this.activityRuntimeSnapshot(session));
+    this.publishTransition(session, transition);
   }
 
-  private publishActivity(session: PiAgentSession, label: string, phase: "active" | "idle" | "error", detail?: string): void {
-    const at = new Date().toISOString();
-    const stored = detail === undefined ? { phase, label, at } : { phase, label, detail, at };
-    this.activities.set(session.sessionId, stored);
-    const activity = detail === undefined ? { sessionId: session.sessionId, phase, label, at } : { sessionId: session.sessionId, phase, label, detail, at };
+  private publishMarkedActivity(
+    session: PiAgentSession,
+    state: SessionActivity["state"],
+    phase: SessionActivity["phase"],
+    label: string,
+    detail: string | undefined,
+    trigger: string,
+  ): void {
+    if (state === undefined) return;
+    this.publishTransition(session, this.activityTracker.mark(
+      session.sessionId,
+      state,
+      phase,
+      label,
+      this.activityRuntimeSnapshot(session),
+      detail === undefined ? {} : { detail },
+      trigger,
+    ));
+  }
+
+  private publishFailedActivity(session: PiAgentSession, detail: string, trigger: string): void {
+    this.publishTransition(session, this.activityTracker.markFailed(session.sessionId, this.activityRuntimeSnapshot(session), detail, trigger));
+  }
+
+  private publishTransition(session: PiAgentSession, transition: SessionActivityTransition): void {
+    if (!transition.changed) return;
+    const activity = transition.current;
     this.workspaceActivity?.applySessionActivity(session.sessionManager.getCwd(), activity);
     this.events.publish(session.sessionId, { type: "activity.update", activity });
     this.events.publishGlobal({ type: "activity.update", activity });
+    this.logger.debug?.({
+      sessionId: session.sessionId,
+      priorState: transition.previous?.state ?? transition.previous?.phase,
+      nextState: activity.state ?? activity.phase,
+      trigger: transition.trigger,
+      turnId: activity.turnId,
+      toolCallId: activity.toolCallId,
+      activeToolCount: transition.activeToolCount,
+      abortable: activity.abortable === true,
+      sequence: activity.sequence,
+    }, "session activity transition");
   }
 
-  private publishStatus(session: PiAgentSession): void {
-    const status = this.statusFromSession(session);
-    this.clearStaleActiveActivity(session);
+  private publishStatus(session: PiAgentSession, activity?: SessionActivity): void {
+    const status = this.statusFromSession(session, activity);
     this.workspaceActivity?.applySessionStatus(session.sessionManager.getCwd(), status);
     this.events.publish(session.sessionId, { type: "status.update", status });
     this.events.publishGlobal({ type: "status.update", status });
   }
 
-  private clearStaleActiveActivity(session: PiAgentSession): void {
-    const current = this.activities.get(session.sessionId);
-    if (current?.phase !== "active" || this.hasActiveWork(session)) return;
-    const at = new Date().toISOString();
-    const stored = { phase: "idle" as const, label: "idle", at };
-    this.activities.set(session.sessionId, stored);
-    const activity = { sessionId: session.sessionId, ...stored };
-    this.events.publish(session.sessionId, { type: "activity.update", activity });
-    this.events.publishGlobal({ type: "activity.update", activity });
-  }
-
-  private statusFromSession(session: PiAgentSession): ClientSessionStatus {
+  private statusFromSession(session: PiAgentSession, activity?: SessionActivity): ClientSessionStatus {
     const stats = session.getSessionStats();
     const model = session.model === undefined ? undefined : modelToClientModel(session.model);
     const contextUsage = session.getContextUsage();
+    const currentActivity = activity ?? this.activityTracker.snapshot(session.sessionId, this.activityRuntimeSnapshot(session)).current;
+    const pendingRequest = this.commandService.pendingRequest(session.sessionId);
+    const authoritativeActivity = pendingRequest === undefined
+      ? currentActivity
+      : this.activityTracker.markWaitingInput(session.sessionId, pendingRequest.requestId, this.activityRuntimeSnapshot(session)).current;
     return {
       sessionId: session.sessionId,
       persisted: sessionFileExists(session.sessionFile),
@@ -1954,10 +1959,20 @@ export class PiSessionService {
       isBashRunning: session.isBashRunning,
       pendingMessageCount: this.pendingMessageCount(session),
       queuedMessages: queuedMessagesFromSession(session, this.compactionQueuedMessages(session.sessionId)),
+      activity: authoritativeActivity,
       messageCount: session.messages.length,
       tokens: stats.tokens,
       cost: stats.cost,
       ...(contextUsage === undefined ? {} : { contextUsage }),
+    };
+  }
+
+  private activityRuntimeSnapshot(session: PiAgentSession) {
+    return {
+      isStreaming: session.isStreaming,
+      isCompacting: session.isCompacting,
+      isBashRunning: session.isBashRunning,
+      pendingMessageCount: this.pendingMessageCount(session),
     };
   }
 

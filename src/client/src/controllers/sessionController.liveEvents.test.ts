@@ -81,6 +81,44 @@ describe("SessionController live events", () => {
     expect(state.status?.messageCount).toBe(8);
   });
 
+  it("hydrates authoritative activity from status snapshots and rejects a stale idle event", () => {
+    const active: SessionActivity = {
+      sessionId: oldSession.id,
+      phase: "active",
+      label: "running command",
+      state: "running-command",
+      at: "2026-05-15T00:00:02.000Z",
+      startedAt: "2026-05-15T00:00:01.000Z",
+      sequence: 2,
+      abortable: true,
+      toolCallId: "bash-1",
+    };
+    const staleIdle: SessionActivity = {
+      sessionId: oldSession.id,
+      phase: "idle",
+      label: "idle",
+      state: "idle",
+      at: "2026-05-15T00:00:01.000Z",
+      sequence: 1,
+      abortable: false,
+    };
+    let state: AppState = { ...initialAppState(), selectedSession: oldSession, sessions: [oldSession] };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { socket: new FakeSocket() },
+    );
+
+    controller.applyGlobalEvent({ type: "activity.update", activity: staleIdle });
+    controller.applyGlobalEvent({ type: "status.update", status: { ...status(oldSession.id), isStreaming: true, activity: active } });
+    controller.flushPendingUpdates();
+
+    expect(state.activity).toEqual(active);
+    expect(state.sessionActivities[oldSession.id]).toEqual(active);
+  });
+
   it("clears stale active activity when an idle status arrives", () => {
     const activeActivity: SessionActivity = { sessionId: oldSession.id, phase: "active", label: "running tool", at: "2026-05-15T00:00:00.000Z" };
     let state: AppState = {

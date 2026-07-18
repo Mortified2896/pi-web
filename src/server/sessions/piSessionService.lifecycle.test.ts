@@ -292,7 +292,7 @@ describe("PiSessionService lifecycle, listing, and reload", () => {
     const extensionErrorActivity = hub.globalEvents.find((event) => event.type === "activity.update" && event.activity.sessionId === "extension-session");
     expect(extensionErrorActivity).toMatchObject({
       type: "activity.update",
-      activity: { sessionId: "extension-session", phase: "error", label: "extension error", detail: "pi-mcp-adapter: MCP failed" },
+      activity: { sessionId: "extension-session", phase: "error", state: "failed", label: "failed", detail: "pi-mcp-adapter: MCP failed" },
     });
 
     await service.dispose();
@@ -324,20 +324,58 @@ describe("PiSessionService lifecycle, listing, and reload", () => {
       const activityPhases = () => hub.globalEvents
         .filter((event) => event.type === "activity.update")
         .map((event) => event.activity.phase);
-      expect(activityPhases()).toEqual(["active"]);
+      expect((await service.status(sessionRef("idle-session"))).activity).toMatchObject({ state: "thinking", phase: "active" });
 
       fake.session.isStreaming = false;
       await vi.advanceTimersByTimeAsync(1_000);
       await vi.advanceTimersByTimeAsync(1_000);
 
-      expect(activityPhases()).toEqual(["active", "idle"]);
+      expect(activityPhases()).toEqual(["idle"]);
     } finally {
       await service?.dispose();
       vi.useRealTimers();
     }
   });
 
-  it("publishes idle activity for SDK completion events", async () => {
+  it("preserves active command state across message completion until the command ends", async () => {
+    const hub = new CapturingSessionEventHub();
+    let listener: ((event: unknown) => void) | undefined;
+    const fake = fakeRuntime("command-session", {
+      isStreaming: true,
+      subscribe: (next) => {
+        listener = next;
+        return () => undefined;
+      },
+    });
+    const service = new PiSessionService(hub, {
+      createAgentRuntime: runtimeCreator(fake.runtime),
+      sessionManager: sessionGateway([sessionRecord("command-session")]),
+      heartbeatIntervalMs: 60_000,
+    });
+
+    await service.status(sessionRef("command-session"));
+    hub.globalEvents.length = 0;
+    listener?.({ type: "tool_execution_start", toolCallId: "bash-1", toolName: "bash" });
+    listener?.({ type: "message_end" });
+
+    const during = await service.status(sessionRef("command-session"));
+    expect(during.activity).toMatchObject({ state: "running-command", phase: "active", toolCallId: "bash-1", abortable: true });
+    expect(hub.globalEvents.filter((event) => event.type === "activity.update").some((event) => event.activity.state === "idle")).toBe(false);
+
+    listener?.({ type: "tool_execution_end", toolCallId: "bash-1", toolName: "bash", isError: false });
+    expect((await service.status(sessionRef("command-session"))).activity).toMatchObject({ state: "thinking", phase: "active" });
+
+    fake.session.isStreaming = false;
+    listener?.({ type: "agent_settled" });
+    expect(hub.globalEvents.filter((event) => event.type === "activity.update").at(-1)).toMatchObject({
+      activity: { state: "completed", phase: "idle" },
+    });
+    expect((await service.status(sessionRef("command-session"))).activity).toMatchObject({ state: "idle", phase: "idle" });
+
+    await service.dispose();
+  });
+
+  it("publishes completed activity for SDK completion events", async () => {
     const hub = new CapturingSessionEventHub();
     let listener: ((event: unknown) => void) | undefined;
     const fake = fakeRuntime("completion-session", {
@@ -354,10 +392,12 @@ describe("PiSessionService lifecycle, listing, and reload", () => {
 
     await service.status(sessionRef("completion-session"));
     hub.globalEvents.length = 0;
-    listener?.({ type: "tool_execution_end", toolName: "read", isError: false });
+    fake.session.isStreaming = false;
+    listener?.({ type: "tool_execution_end", toolCallId: "read-1", toolName: "read", isError: false });
+    listener?.({ type: "agent_settled" });
 
     expect(hub.globalEvents.filter((event) => event.type === "activity.update")).toMatchObject([
-      { activity: { sessionId: "completion-session", phase: "idle", label: "tool complete", detail: "read" } },
+      { activity: { sessionId: "completion-session", state: "completed", phase: "idle", label: "completed" } },
     ]);
 
     await service.dispose();

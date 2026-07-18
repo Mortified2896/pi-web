@@ -12,15 +12,24 @@ export class SessionSocket {
   private shouldReconnect = false;
   private hasOpened = false;
   private onReconnect: (() => void) | undefined;
+  private onConnectionStateChange: ((state: "connecting" | "connected" | "reconnecting" | "disconnected") => void) | undefined;
   private machineId = "local";
 
-  connect(session: SessionRef, onEvent: (event: SessionUiEvent) => void, onReconnect?: () => void, machineId = "local"): void {
+  connect(
+    session: SessionRef,
+    onEvent: (event: SessionUiEvent) => void,
+    onReconnect?: () => void,
+    machineId = "local",
+    onConnectionStateChange?: (state: "connecting" | "connected" | "reconnecting" | "disconnected") => void,
+  ): void {
     this.close();
     this.machineId = machineId;
     this.session = session;
     this.onEvent = onEvent;
     this.onReconnect = onReconnect;
+    this.onConnectionStateChange = onConnectionStateChange;
     this.shouldReconnect = true;
+    this.onConnectionStateChange?.("connecting");
     this.open();
   }
 
@@ -36,6 +45,8 @@ export class SessionSocket {
     this.session = undefined;
     this.onEvent = undefined;
     this.onReconnect = undefined;
+    this.onConnectionStateChange?.("disconnected");
+    this.onConnectionStateChange = undefined;
     this.hasOpened = false;
     this.machineId = "local";
   }
@@ -46,6 +57,7 @@ export class SessionSocket {
     this.socket = socket;
     socket.onopen = () => {
       this.reconnectDelay = 500;
+      this.onConnectionStateChange?.("connected");
       if (this.hasOpened) this.onReconnect?.();
       this.hasOpened = true;
     };
@@ -53,6 +65,7 @@ export class SessionSocket {
     socket.onerror = () => { socket.close(); };
     socket.onclose = () => {
       if (this.socket === socket) this.socket = undefined;
+      if (this.shouldReconnect) this.onConnectionStateChange?.("reconnecting");
       this.scheduleReconnect();
     };
   }
